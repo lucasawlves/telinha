@@ -448,9 +448,25 @@
 </aside>
 <div id="avisos" aria-live="polite"></div>
 
+<link rel="preconnect" href="https://0.peerjs.com" crossorigin>
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
+// ===== CONEXÃO MAIS RÁPIDA E QUE NÃO CAI =====
+// vários servidores STUN (Google + Cloudflare) para achar o caminho direto entre os PCs mais rápido;
+// os TURN do PeerJS ficam de reserva para quem está atrás de roteador chato
+const PEER_OPTS = { config: { iceCandidatePoolSize: 4, iceServers: [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' }
+] } };
+// cria o Peer e, se cair a conexão com o servidor do PeerJS (comum no servidor grátis),
+// reconecta sozinho: antes disso o código da sala "morria" e ninguém mais conseguia entrar
+function novoPeer(id) {
+  const p = id ? new Peer(id, PEER_OPTS) : new Peer(PEER_OPTS);
+  p.on('disconnected', () => setTimeout(() => { if (!p.destroyed && p.disconnected) try { p.reconnect(); } catch (e) {} }, 1000));
+  return p;
+}
 // ===== OTIMIZAÇÕES DA TRANSMISSÃO =====
 // 1) vídeo: prefere H.264, que a placa de vídeo codifica sozinha (menos peso no processador = menos travada)
 (() => { try {
@@ -745,16 +761,23 @@ chatEnviar = txt => {
 };
 
 // ===== ESPECTADOR (entra pelo campo LINK DA TRANSMISSÃO da tela inicial) =====
-function assistir(id) {
+function assistir(id, tentativa = 0) {
   if (peer) try { peer.destroy(); } catch (e) {}
+  clearTimeout(window.__vdemora);
   hostId = id; souHost = false; sala = { membros: [], telas: [] };
   $('link').value = id; $('share').classList.remove('hide');  // dá pra copiar o código da sala
-  st('Conectando...');
-  peer = window.__vpeer = new Peer();
+  st(tentativa ? 'Conectando... (tentativa ' + (tentativa + 1) + ')' : 'Conectando...');
+  const meu = peer = window.__vpeer = novoPeer();
+  // se em 12s não entrou na sala, tenta de novo do zero (até 4 vezes) em vez de ficar travado em "Conectando..."
+  const deNovo = () => { clearTimeout(window.__vdemora); if (peer !== meu) return;
+    if (tentativa < 3) setTimeout(() => { if (peer === meu) assistir(id, tentativa + 1); }, 800);
+    else st('Não deu para conectar. Confira o código e tente de novo.'); };
+  window.__vdemora = setTimeout(() => { if (!conn || !conn.open) deNovo(); }, 12000);
   peer.on('call', receber);
   peer.on('open', () => {
     const c = conn = peer.connect(hostId, { reliable: true });
     c.on('open', () => {
+      clearTimeout(window.__vdemora);
       st(''); c.send({ t: 'oi', ...perfilEu() }); chatAbrir();
       const ping = setInterval(() => { if (c.open) try { c.send({ t: 'ping' }); } catch (e) {} else clearInterval(ping); }, 4000);  // "ainda estou aqui"
     });
@@ -769,7 +792,11 @@ function assistir(id) {
     });
     c.on('close', () => { if (conn !== c) return; st('Sala encerrada.'); limparTudo(); });
   });
-  peer.on('error', e => st('Erro: ' + e.type));
+  peer.on('error', e => {
+    // erros de rede/servidor ou sala ainda não encontrada: tenta de novo sozinho
+    if (['peer-unavailable', 'network', 'server-error', 'socket-error', 'socket-closed', 'webrtc'].includes(e.type) && !(conn && conn.open)) deNovo();
+    else st('Erro: ' + e.type);
+  });
 }
 $('play').onclick = () => { v.muted = querMudo = false; v.play(); $('play').classList.add('hide'); };
 window.assistir = assistir;
@@ -777,7 +804,7 @@ window.assistir = assistir;
 // ===== DONO DA SALA: cria o código na primeira vez que compartilha =====
 function criarSala(tentativa = 0) {
   souHost = true;
-  peer = new Peer(window.codigoPersona());  // ex.: last-surprise-4821
+  peer = novoPeer(window.codigoPersona());  // ex.: last-surprise-4821
   peer.on('open', id => {
     hostId = id; $('link').value = id;  // o código vai direto no campo LINK DA TRANSMISSÃO
     $('share').classList.remove('hide');
