@@ -1,0 +1,4 @@
+build/
+programa/build/node_modules/
+programa/build/package*.json
+programa/Telinha-Instalador.exe

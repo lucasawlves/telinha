@@ -1,0 +1,54 @@
+# Gera o Telinha-Instalador.exe e publica em Releases.
+# Como usar: aumente "version" em programa/package.json e "programa" em versao.json,
+# depois crie uma tag com o mesmo número (ex.: v1.2.0) — ou rode este workflow à mão em Actions.
+name: Publicar programa
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  instalador:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Ferramentas (NSIS e MinGW)
+        run: sudo apt-get update && sudo apt-get install -y nsis mingw-w64
+      - name: Montar a pasta do programa
+        run: |
+          set -e
+          VERSAO=$(node -p "require('./programa/package.json').version")
+          echo "VERSAO=$VERSAO" >> $GITHUB_ENV
+          curl -sSL -o electron.zip https://github.com/electron/electron/releases/download/v44.11.3/electron-v44.11.3-win32-x64.zip
+          mkdir -p build/Telinha && unzip -q electron.zip -d build/Telinha
+          cd build/Telinha
+          mv electron.exe Telinha.exe
+          rm -f resources/default_app.asar
+          mkdir -p resources/app
+          cp ../../programa/main.js ../../programa/preload.js ../../programa/package.json ../../programa/icone.ico resources/app/
+          cp ../../index.html resources/app/index.html
+          x86_64-w64-mingw32-g++ -O2 -static -o resources/app/captura-audio.exe ../../programa/captura-audio.cpp -lole32 -luuid
+      - name: Ícone no Telinha.exe
+        run: |
+          cd programa/build
+          npm init -y >/dev/null && npm install --no-audit --no-fund resedit@2.0.3 pe-library@1.0.1
+          node icone.mjs ../../build/Telinha/Telinha.exe ../icone.ico
+      - name: Instalador
+        run: |
+          makensis -V2 -DORIGEM=$GITHUB_WORKSPACE/build/Telinha -DVERSAO=$VERSAO programa/telinha.nsi
+          ls -la programa/Telinha-Instalador.exe
+      - name: Publicar em Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v$VERSAO"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" programa/Telinha-Instalador.exe --clobber
+          else
+            gh release create "$TAG" programa/Telinha-Instalador.exe --title "Telinha $VERSAO" \
+              --notes "Baixe o Telinha-Instalador.exe abaixo. Se o Windows mostrar 'O Windows protegeu o computador', clique em Mais informações > Executar assim mesmo. Quem já tem a Telinha recebe o aviso de NOVA VERSÃO sozinho."
+          fi
