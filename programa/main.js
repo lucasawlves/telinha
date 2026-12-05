@@ -1,6 +1,6 @@
 // Telinha (programa de PC): abre a mesma página da Telinha e adiciona
 // 1) lista de janelas para compartilhar  2) som só do programa escolhido (captura-audio.exe)
-const { app, BrowserWindow, desktopCapturer, ipcMain, session, shell, dialog, net } = require('electron');
+const { app, BrowserWindow, desktopCapturer, ipcMain, session, shell, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -14,7 +14,7 @@ const INSTALADOR = `https://github.com/${GITHUB_USUARIO}/telinha/releases/latest
 const online = GITHUB_USUARIO !== 'USUARIO' || !!process.env.TELINHA_SITE;
 const { spawn } = require('child_process');
 
-let win = null, captura = null;
+let win = null, captura = null, trocando = false;  // trocando = janelinha de atualização aberta
 
 // não deixa o Windows/Chromium "economizar" quando a Telinha fica minimizada ou atrás do jogo:
 // sem isso a transmissão perde quadros e trava enquanto você joga em tela cheia
@@ -46,36 +46,82 @@ function pararCaptura() { if (captura) { try { captura.kill(); } catch (e) {} ca
 const maior = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
   for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
 
-async function conferirAtualizacao() {
-  if (!online) return;
+// Confere o versao.json ANTES de abrir a Telinha. Se tiver versão nova, abre a janelinha 8 bits
+// (atualizar.html): baixa o instalador mostrando a barra, roda ele em modo silencioso (/S) e fecha;
+// o instalador reabre a Telinha sozinho com --atualizado, que mostra "ATUALIZADO!" por um instante.
+async function buscarVersao() {
+  if (!online) return null;
   try {
-    const r = await net.fetch(SITE + 'versao.json?t=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) return;
+    const r = await Promise.race([net.fetch(SITE + 'versao.json?t=' + Date.now(), { cache: 'no-store' }),
+      new Promise((_, n) => setTimeout(() => n(new Error('demorou')), 4000))]);
+    if (!r.ok) return null;
     const info = await r.json();
-    if (!info.programa || !maior(info.programa, app.getVersion()) || !win) return;
-    if (process.env.TELINHA_TESTE) console.log('TESTE nova versao', info.programa);
-    const { response } = await dialog.showMessageBox(win, {
-      type: 'info', title: 'NOVA VERSÃO', buttons: ['Atualizar agora', 'Depois'], defaultId: 0, cancelId: 1,
-      message: 'Tem uma versão nova da Telinha (' + info.programa + ').',
-      detail: (info.novidades ? info.novidades + '\n\n' : '') + 'Clique em "Atualizar agora": ela baixa e instala por cima, sem perder nada.'
-    });
-    if (response !== 0) return;
-    win.setTitle('Telinha - baixando atualização...'); win.setProgressBar(2);
+    return info.programa && maior(info.programa, app.getVersion()) ? info : null;
+  } catch (e) { return null; }
+}
+
+function janelaAtt() {
+  trocando = true;
+  const j = new BrowserWindow({
+    icon: path.join(__dirname, 'icone.ico'), width: 560, height: 380, resizable: false, maximizable: false,
+    frame: false, backgroundColor: '#e60000', title: 'Telinha - atualizando', show: false,
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false }
+  });
+  j.once('ready-to-show', () => j.show());
+  j.loadFile(path.join(__dirname, 'atualizar.html'));
+  return new Promise(ok => j.webContents.once('did-finish-load', () => ok(j)));
+}
+
+async function atualizar(info) {
+  const j = await janelaAtt();
+  let desistiu = false, leitor = null;
+  const mandar = d => { if (!j.isDestroyed()) j.webContents.send('att', d); };
+  const seguir = () => { desistiu = true; try { leitor && leitor.cancel(); } catch (e) {} criarJanela(); if (!j.isDestroyed()) j.close(); trocando = false; };
+  ipcMain.once('att-depois', seguir);
+  j.on('closed', () => { if (!desistiu && !win) { desistiu = true; criarJanela(); } trocando = false; });
+  mandar({ fase: 'baixando', versao: info.programa, novidades: info.novidades || '', baixado: 0, total: 0 });
+  try {
     const d = await net.fetch(info.download || INSTALADOR);
     if (!d.ok) throw new Error('download ' + d.status);
-    const total = +d.headers.get('content-length') || 0, partes = []; let baixado = 0;
-    const leitor = d.body.getReader();
-    for (;;) { const { done, value } = await leitor.read(); if (done) break; partes.push(Buffer.from(value)); baixado += value.length;
-      if (total && win) { win.setProgressBar(baixado / total); win.setTitle('Telinha - baixando atualização ' + Math.round(baixado * 100 / total) + '%'); } }
+    const total = +d.headers.get('content-length') || 0, partes = []; let baixado = 0, ultimo = 0;
+    leitor = d.body.getReader();
+    for (;;) {
+      const { done, value } = await leitor.read(); if (done || desistiu) break;
+      partes.push(Buffer.from(value)); baixado += value.length;
+      const agora = Date.now();
+      if (agora - ultimo > 80) { ultimo = agora; mandar({ fase: 'baixando', baixado, total });
+        if (!j.isDestroyed()) j.setProgressBar(total ? baixado / total : 2); }
+    }
+    if (desistiu) return;
+    if (total && baixado < total) throw new Error('download incompleto');
+    mandar({ fase: 'baixando', baixado, total: total || baixado });
     const arq = path.join(os.tmpdir(), 'Telinha-Instalador-' + info.programa + '.exe');
-    fs.writeFileSync(arq, Buffer.concat(partes));
-    const erro = await shell.openPath(arq);
-    if (erro) throw new Error(erro);
-    setTimeout(() => app.quit(), 1500);
+    fs.writeFileSync(arq, Buffer.concat(partes), { mode: 0o755 });
+    mandar({ fase: 'instalando' }); if (!j.isDestroyed()) j.setProgressBar(2);
+    await new Promise(ok => setTimeout(ok, 1800));   // deixa ver o "INSTALANDO"
+    if (desistiu) return;
+    const p = spawn(arq, ['/S'], { detached: true, stdio: 'ignore' });
+    p.on('error', e => { if (!desistiu) { if (!j.isDestroyed()) j.setProgressBar(-1); mandar({ fase: 'erro', erro: String(e.message).slice(0, 60) }); } });
+    p.once('spawn', () => { p.unref(); setTimeout(() => { if (!desistiu) { desistiu = true; app.quit(); } }, 1200); });
   } catch (e) {
-    if (win) { win.setProgressBar(-1); win.setTitle('Telinha'); }
-    dialog.showErrorBox('Telinha', 'Não deu para atualizar agora (' + e.message + '). Tente de novo mais tarde.');
+    if (desistiu) return;
+    if (!j.isDestroyed()) j.setProgressBar(-1);
+    mandar({ fase: 'erro', erro: String(e.message || e).slice(0, 60) });
   }
+}
+
+async function iniciar() {
+  if (process.argv.includes('--atualizado')) {   // acabou de atualizar: mostra "ATUALIZADO!" rapidinho
+    const j = await janelaAtt();
+    j.webContents.send('att', { fase: 'pronto', versao: app.getVersion() });
+    await new Promise(ok => setTimeout(ok, 1800));
+    if (!win) criarJanela();
+    if (!j.isDestroyed()) j.close();
+    trocando = false;
+    return;
+  }
+  const info = await buscarVersao();
+  if (info) atualizar(info); else criarJanela();
 }
 
 app.whenReady().then(() => {
@@ -104,8 +150,7 @@ app.whenReady().then(() => {
     return true;
   });
   ipcMain.handle('audio-parar', () => { pararCaptura(); return true; });
-  criarJanela();
-  setTimeout(conferirAtualizacao, 4000);
+  iniciar();
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) criarJanela(); });
 });
-app.on('window-all-closed', () => { pararCaptura(); app.quit(); });
+app.on('window-all-closed', () => { if (trocando) return; pararCaptura(); app.quit(); });
