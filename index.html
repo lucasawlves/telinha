@@ -572,6 +572,7 @@ const cards = new Map();                         // id -> { el, video } (quadrad
 let sala = { membros: [], telas: [] };
 let principal = null;                            // id da tela grande ('eu' = a minha)
 const conns = new Set(), telasAtivas = new Set(); // só no dono
+const saidas = new Map();  // dono: SAIU esperando alguns segundos (se a pessoa volta sozinha, não aparece SAIU/ENTROU)
 // relógio que não "dorme" com a aba em segundo plano: o navegador segura o setInterval de aba escondida
 // (até 1x por minuto) e aí o "ainda estou aqui" atrasava e a pessoa aparecia como SAIU sem ter saído
 let relW = null, relN = 0; const relF = new Map();
@@ -580,8 +581,10 @@ try {
   relW.onmessage = e => { const f = relF.get(e.data); if (f) f(); };
 } catch (e) { relW = null; }
 function tique(fn, ms) {
-  if (relW) { const i = ++relN; relF.set(i, fn); relW.postMessage([1, i, ms]); return () => { if (relF.delete(i)) relW.postMessage([0, i]); }; }
-  const h = setInterval(fn, ms); return () => clearInterval(h);
+  let ult = 0; const roda = () => { const t = Date.now(); if (t - ult < ms * 0.7) return; ult = t; fn(); };
+  const h = setInterval(roda, ms);  // reserva, caso o Worker não ande
+  if (relW) { const i = ++relN; relF.set(i, roda); try { relW.postMessage([1, i, ms]); } catch (e) {} return () => { clearInterval(h); if (relF.delete(i)) try { relW.postMessage([0, i]); } catch (e) {} }; }
+  return () => clearInterval(h);
 }
 // id fixo desta aba: se a pessoa entra de novo (recarregou, caiu e voltou), o dono troca a conexão velha sem dizer SAIU
 const meuCid = (() => { try { let x = sessionStorage.getItem('telinha-cid'); if (!x) { x = Math.random().toString(36).slice(2) + Date.now().toString(36); sessionStorage.setItem('telinha-cid', x); } return x; } catch (e) { return Math.random().toString(36).slice(2); } })();
@@ -751,6 +754,7 @@ function limparTudo() {
   principal = null; v.srcObject = null; $('play').classList.add('hide'); render();
 }
 encerrar = () => {
+  if (souHost) conns.forEach(x => { if (x.open) try { x.send({ t: 'fim' }); } catch (e) {} });  // a sala acabou de verdade
   limparTudo();
   if (peer) try { peer.destroy(); } catch (e) {}
   peer = null; window.__vpeer = null; conn = null; souHost = false; hostId = null;
@@ -794,11 +798,12 @@ function assistir(id) {
   st('Conectando...');
   const p = peer = window.__vpeer = new Peer();
   const religar = manterLigado(p);
-  let entrou = false, tentativa = 0, relogio = null;
+  let entrou = false, tentativa = 0, relogio = null, jaEntrou = false, fim = false;
   const falhou = motivo => {
     if (peer !== p || entrou) return;
     clearTimeout(relogio);
     if (++tentativa > TENTATIVAS_SALA) {
+      if (jaEntrou) { st('Sala encerrada.'); limparTudo(); return; }
       st(motivo === 'sala' ? 'Sala não encontrada. Confira o código ou peça pra quem criou a sala mandar de novo.'
                            : 'Não deu pra conectar. Tente de novo (a rede pode estar bloqueando).');
       return;
@@ -818,17 +823,28 @@ function assistir(id) {
     c.on('open', () => {
       if (conn !== c) return;
       abriu = entrou = true; clearTimeout(relogio);
+      const voltando = jaEntrou; jaEntrou = true; tentativa = 0;
       st(''); c.send({ t: 'oi', ...perfilEu(), cid: meuCid }); chatAbrir();
+      if (voltando && stream) {  // voltei para a sala compartilhando: manda a minha tela de novo
+        enviando.forEach(x => { try { x.close(); } catch (e) {} }); enviando.clear(); anunciarTela(true);
+      }
       const parar = tique(() => { if (c.open) try { c.send({ t: 'ping' }); } catch (e) {} else parar(); }, 4000);  // "ainda estou aqui"
     });
     c.on('data', d => {
       if (!d || typeof d !== 'object') return;
       if (d.t === 'ping') { try { c.send({ t: 'pong' }); } catch (e) {} return; }  // dono perguntou se ainda estou aqui
+      if (d.t === 'fim') { fim = true; return; }  // dono fechou a sala
       if (['msg', 'entrou', 'saiu'].includes(d.t)) { chatAdd(d); if (d.t === 'entrou') aviso(d); }
       else if (d.t === 'pedido' && d.de) aplicarPedido(d.de, d);
       else if (d.t === 'sala') { sala = { membros: Array.isArray(d.membros) ? d.membros : [], telas: Array.isArray(d.telas) ? d.telas : [] }; aplicarSala(); render(); }
     });
-    c.on('close', () => { if (conn !== c || !abriu) return; st('Sala encerrada.'); limparTudo(); });
+    c.on('close', () => {
+      if (conn !== c || !abriu) return;
+      if (fim || peer !== p || p.destroyed) { st('Sala encerrada.'); limparTudo(); return; }
+      // caiu sem o dono fechar a sala (rede piscou, dono achou que eu saí): entra de novo sozinho
+      conn = null; entrou = false; st('Reconectando à sala...');
+      clearTimeout(relogio); relogio = setTimeout(conectar, 1000);
+    });
   };
   p.on('call', receber);
   p.on('open', () => { if (!entrou) conectar(); });  // também roda depois de religar
@@ -859,12 +875,19 @@ function criarSala(tentativa = 0) {
     // saída: aviso de tchau, conexão fechada/caída ou sem sinal (o 'close' do PeerJS às vezes não chega).
     // "Sem sinal" só conta se a ligação também caiu (ICE fora do ar) por 12s, ou 45s sem nada mesmo com ela de pé:
     // quem está transmitindo pesado ou com a aba escondida pode atrasar o "ainda estou aqui" sem ter saído.
-    const saiu = () => {
+    const saiu = porTchau => {
       if (c.foi) return; c.foi = true;
       c.pararVigia && c.pararVigia(); telasAtivas.delete(c.peer); removerTela(c.peer);
       const e = enviando.get(c.peer); if (e) { try { e.close(); } catch (x) {} enviando.delete(c.peer); }
       const outra = c.cid && [...conns].some(x => x !== c && x.cid === c.cid);  // mesma pessoa já voltou por outra conexão
-      if (conns.delete(c)) { if (!c.silencio && !outra) difunde({ t: 'saiu', ...c.perfil }); atualizarSala(); }
+      if (conns.delete(c)) {
+        if (!c.silencio && !outra) {
+          const m = { t: 'saiu', ...c.perfil };
+          if (porTchau === true || !c.cid) difunde(m);
+          else { clearTimeout(saidas.get(c.cid)); saidas.set(c.cid, setTimeout(() => { saidas.delete(c.cid); difunde(m); }, 10000)); }
+        }
+        atualizarSala();
+      }
       try { c.close(); } catch (e) {}
     };
     c.saiu = saiu;
@@ -881,13 +904,14 @@ function criarSala(tentativa = 0) {
     c.on('data', d => {
       c.visto = Date.now();
       if (!d || typeof d !== 'object') return;
-      if (d.t === 'tchau') return saiu();
+      if (d.t === 'tchau') return saiu(true);
       if (d.t === 'ping' || d.t === 'pong') return;
       if (d.t === 'oi' && !c.perfil) {
         c.perfil = { nome: limpaNome(d.nome), av: Math.max(0, Math.min(6, d.av | 0)) };
         c.cid = typeof d.cid === 'string' ? d.cid.slice(0, 40) : '';
-        let voltou = false;  // mesma aba entrando de novo: tira a conexão velha sem avisar SAIU/ENTROU
-        if (c.cid) [...conns].forEach(x => { if (x !== c && x.cid === c.cid) { voltou = true; x.silencio = true; x.saiu(); } });
+        let voltou = false;  // mesma aba entrando de novo: sem avisar SAIU/ENTROU
+        if (c.cid && saidas.has(c.cid)) { clearTimeout(saidas.get(c.cid)); saidas.delete(c.cid); voltou = true; }
+        if (c.cid) [...conns].forEach(x => { if (x !== c && x.cid === c.cid) { voltou = true; x.silencio = true; } });
         conns.add(c); if (!voltou) difunde({ t: 'entrou', ...c.perfil }); atualizarSala();
       }
       else if (d.t === 'msg' && c.perfil) { const txt = String(d.txt || '').trim().slice(0, 200); if (txt) difunde({ t: 'msg', ...c.perfil, txt }, c); }
