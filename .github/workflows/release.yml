@@ -29,7 +29,7 @@ jobs:
           mv electron.exe Telinha.exe
           rm -f resources/default_app.asar
           mkdir -p resources/app
-          cp ../../programa/main.js ../../programa/preload.js ../../programa/package.json ../../programa/icone.ico resources/app/
+          cp ../../programa/main.js ../../programa/preload.js ../../programa/atualizar.html ../../programa/package.json ../../programa/icone.ico resources/app/
           cp ../../index.html resources/app/index.html
           x86_64-w64-mingw32-g++ -O2 -static -o resources/app/captura-audio.exe ../../programa/captura-audio.cpp -lole32 -luuid
       - name: Ícone no Telinha.exe
