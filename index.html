@@ -383,6 +383,7 @@
     <option value="1080,60,8000">1080p 60fps</option>
     <option value="1440,60,12000">1440p 60fps</option>
     <option value="0,60,16000">Original 60fps</option>
+    <option value="1080,60,10000,jogo">JOGO 1080p 60fps</option>
   </select></label>
   <label id="brw" class="sel px" title="Bitrate (quanto de internet a live usa por pessoa assistindo)"><select id="br" aria-label="Bitrate">
     <option value="0" selected>Bitrate auto</option>
@@ -470,6 +471,8 @@ window.somSdp = sdp => { try {
   const m = sdp.match(/a=rtpmap:(\d+) opus\/48000\/2/i); if (!m) return sdp;
   return sdp.replace(new RegExp('a=fmtp:' + m[1] + ' ([^\r\n]*)'), (x, r) => 'a=fmtp:' + m[1] + ' ' + r.split(';').filter(k => !/^(stereo|sprop-stereo|maxaveragebitrate|useinbandfec)=/.test(k)).concat(['stereo=1', 'sprop-stereo=1', 'maxaveragebitrate=128000', 'useinbandfec=1']).join(';'));
 } catch (e) { return sdp; } };
+// modo JOGO: mesmo codec e resolução (1080p, VP8), mas trata como vídeo em movimento e segura 60fps em vez de pular quadros
+const modoJogo = () => /jogo/.test($('q').value);
 const st = t => $('st').textContent = t;
 const v = $('v');
 const fs = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
@@ -646,7 +649,8 @@ function enviarPara(id) {
       const pd = pedidos.get(id);
       p.encodings[0].maxBitrate = (pd && pd.kbps ? Math.min(bitrate, pd.kbps) : bitrate) * 1000;
       p.encodings[0].scaleResolutionDownBy = pd ? pd.esc : 1;
-      p.degradationPreference = 'balanced';  // se a internet apertar, baixa um pouco a nitidez E o fps em vez de congelar
+      if (modoJogo()) { p.degradationPreference = 'maintain-framerate'; p.encodings[0].maxFramerate = +$('q').value.split(',')[1] || 60; }  // jogo: se apertar, baixa a nitidez e segura o fps
+      else { p.degradationPreference = 'balanced'; delete p.encodings[0].maxFramerate; }  // se a internet apertar, baixa um pouco a nitidez E o fps em vez de congelar
       s.setParameters(p).catch(() => {});
     }
   });
@@ -885,9 +889,10 @@ $('rq').onchange = () => { salvarAjuste('telinha-rq', $('rq').value); pedirQuali
 $('buf').onchange = () => { salvarAjuste('telinha-buf', $('buf').value); telas.forEach(t => t.call && reserva(t.call)); };
 // trocar a qualidade no meio da live muda na hora (resolução, fps e bitrate), sem precisar compartilhar de novo
 $('q').addEventListener('change', () => {
-  if (!+$('br').value) $('br').onchange();
+  if (!+$('br').value) $('br').onchange(); else enviando.forEach(c => c.setBitrate && c.setBitrate());
   const t = stream && stream.getVideoTracks()[0]; if (!t) return;
   const [h, fps] = $('q').value.split(',').map(Number);
+  t.contentHint = modoJogo() || fps >= 60 ? 'motion' : 'detail';
   const c = { frameRate: { ideal: fps, max: fps } }; if (h) c.height = { ideal: h, max: h };
   t.applyConstraints(c).catch(e => console.error('qualidade', e));
 });
@@ -899,15 +904,17 @@ setInterval(async () => {
   if (t && t.call && t.call.peerConnection) {
     let r0 = null; try { (await t.call.peerConnection.getStats()).forEach(r => { if (r.type === 'inbound-rtp' && r.kind === 'video') r0 = r; }); } catch (e) {}
     const a = r0 && taxaAnt.get('in' + principal); if (r0) agora.set('in' + principal, r0);
-    if (a && r0.timestamp > a.timestamp) txt = '↓ ' + ((r0.bytesReceived - a.bytesReceived) * 8 / (r0.timestamp - a.timestamp) / 1000).toFixed(1).replace('.', ',') + ' Mbps';
+    if (a && r0.timestamp > a.timestamp) txt = '↓ ' + ((r0.bytesReceived - a.bytesReceived) * 8 / (r0.timestamp - a.timestamp) / 1000).toFixed(1).replace('.', ',') + ' Mbps' + (r0.framesPerSecond ? ' · ' + Math.round(r0.framesPerSecond) + ' FPS' : '');
   } else if (stream) {
-    let soma = 0, n = 0;
+    let soma = 0, n = 0, fpsMin = 0, motivo = '';
     for (const [id, c] of enviando) {
       try { (await c.peerConnection.getStats()).forEach(r => {
         if (r.type === 'outbound-rtp' && r.kind === 'video') { const k = id + r.ssrc, a = taxaAnt.get(k); agora.set(k, r);
-          if (a && r.timestamp > a.timestamp) { soma += (r.bytesSent - a.bytesSent) * 8 / (r.timestamp - a.timestamp); n++; } } }); } catch (e) {}
+          if (a && r.timestamp > a.timestamp) { soma += (r.bytesSent - a.bytesSent) * 8 / (r.timestamp - a.timestamp); n++; }
+          if (r.framesPerSecond != null) fpsMin = fpsMin ? Math.min(fpsMin, r.framesPerSecond) : r.framesPerSecond;
+          if (r.qualityLimitationReason === 'cpu') motivo = ' · PC PESADO'; else if (r.qualityLimitationReason === 'bandwidth' && !motivo) motivo = ' · INTERNET'; } }); } catch (e) {}
     }
-    if (n) txt = '↑ ' + (soma / n / 1000).toFixed(1).replace('.', ',') + ' Mbps' + (n > 1 ? ' x' + n : '');
+    if (n) txt = '↑ ' + (soma / n / 1000).toFixed(1).replace('.', ',') + ' Mbps' + (n > 1 ? ' x' + n : '') + (fpsMin ? ' · ' + Math.round(fpsMin) + ' FPS' : '') + motivo;
   }
   taxaAnt = agora;
   if (txt || !agora.size) $('taxa').textContent = txt;
@@ -927,7 +934,7 @@ async function start(tabOnly, pronto) {
       audio: { suppressLocalAudioPlayback: false, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       preferCurrentTab: false, selfBrowserSurface: 'exclude', systemAudio: 'exclude', monitorTypeSurfaces: 'exclude', surfaceSwitching: 'include', windowAudio: 'exclude'
     } : { video: vid, audio: false });
-    nova.getVideoTracks()[0].contentHint = fps >= 60 ? 'motion' : 'detail';  // 30fps: prioriza nitidez
+    nova.getVideoTracks()[0].contentHint = modoJogo() || fps >= 60 ? 'motion' : 'detail';  // 30fps: prioriza nitidez
   } catch (e) { st(''); return; }
   stop(!!pronto, true);
   stream = nova;
