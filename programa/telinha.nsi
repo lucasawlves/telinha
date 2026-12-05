@@ -3,7 +3,7 @@ Unicode true
 !include "MUI2.nsh"
 !define NOME "Telinha"
 !ifndef VERSAO
-  !define VERSAO "1.2.0"
+  !define VERSAO "1.1.0"
 !endif
 !ifndef ORIGEM
   !define ORIGEM "Telinha"
@@ -44,9 +44,6 @@ Section "Telinha"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Telinha" "UninstallString" '"$INSTDIR\Desinstalar.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Telinha" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Telinha" "NoRepair" 1
-  ; atualização automática (instalador rodado com /S pelo programa): reabre a Telinha sozinha
-  IfSilent 0 +2
-  Exec '"$INSTDIR\Telinha.exe" --atualizado'
 SectionEnd
 
 Section "Uninstall"
