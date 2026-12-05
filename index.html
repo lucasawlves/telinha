@@ -572,6 +572,19 @@ const cards = new Map();                         // id -> { el, video } (quadrad
 let sala = { membros: [], telas: [] };
 let principal = null;                            // id da tela grande ('eu' = a minha)
 const conns = new Set(), telasAtivas = new Set(); // só no dono
+// relógio que não "dorme" com a aba em segundo plano: o navegador segura o setInterval de aba escondida
+// (até 1x por minuto) e aí o "ainda estou aqui" atrasava e a pessoa aparecia como SAIU sem ter saído
+let relW = null, relN = 0; const relF = new Map();
+try {
+  relW = new Worker(URL.createObjectURL(new Blob(['const t={};onmessage=e=>{const[l,i,ms]=e.data;if(l)t[i]=setInterval(()=>postMessage(i),ms);else{clearInterval(t[i]);delete t[i];}}'], { type: 'text/javascript' })));
+  relW.onmessage = e => { const f = relF.get(e.data); if (f) f(); };
+} catch (e) { relW = null; }
+function tique(fn, ms) {
+  if (relW) { const i = ++relN; relF.set(i, fn); relW.postMessage([1, i, ms]); return () => { if (relF.delete(i)) relW.postMessage([0, i]); }; }
+  const h = setInterval(fn, ms); return () => clearInterval(h);
+}
+// id fixo desta aba: se a pessoa entra de novo (recarregou, caiu e voltou), o dono troca a conexão velha sem dizer SAIU
+const meuCid = (() => { try { let x = sessionStorage.getItem('telinha-cid'); if (!x) { x = Math.random().toString(36).slice(2) + Date.now().toString(36); sessionStorage.setItem('telinha-cid', x); } return x; } catch (e) { return Math.random().toString(36).slice(2); } })();
 const meuId = () => peer && peer.id;
 const nomeDe = id => { if (id === 'eu' || id === meuId()) return { ...perfilEu(), nome: 'VOCÊ' }; return sala.membros.find(x => x.id === id) || { nome: 'ANÔNIMO', av: 0 }; };
 const alvos = () => sala.membros.map(m => m.id).filter(id => id && id !== meuId());
@@ -805,11 +818,12 @@ function assistir(id) {
     c.on('open', () => {
       if (conn !== c) return;
       abriu = entrou = true; clearTimeout(relogio);
-      st(''); c.send({ t: 'oi', ...perfilEu() }); chatAbrir();
-      const ping = setInterval(() => { if (c.open) try { c.send({ t: 'ping' }); } catch (e) {} else clearInterval(ping); }, 4000);  // "ainda estou aqui"
+      st(''); c.send({ t: 'oi', ...perfilEu(), cid: meuCid }); chatAbrir();
+      const parar = tique(() => { if (c.open) try { c.send({ t: 'ping' }); } catch (e) {} else parar(); }, 4000);  // "ainda estou aqui"
     });
     c.on('data', d => {
       if (!d || typeof d !== 'object') return;
+      if (d.t === 'ping') { try { c.send({ t: 'pong' }); } catch (e) {} return; }  // dono perguntou se ainda estou aqui
       if (['msg', 'entrou', 'saiu'].includes(d.t)) { chatAdd(d); if (d.t === 'entrou') aviso(d); }
       else if (d.t === 'pedido' && d.de) aplicarPedido(d.de, d);
       else if (d.t === 'sala') { sala = { membros: Array.isArray(d.membros) ? d.membros : [], telas: Array.isArray(d.telas) ? d.telas : [] }; aplicarSala(); render(); }
@@ -842,15 +856,25 @@ function criarSala(tentativa = 0) {
   });
   peer.on('call', receber);
   peer.on('connection', c => {
-    // saída: aviso de tchau, conexão fechada/caída ou 12s sem sinal (o 'close' do PeerJS às vezes não chega)
+    // saída: aviso de tchau, conexão fechada/caída ou sem sinal (o 'close' do PeerJS às vezes não chega).
+    // "Sem sinal" só conta se a ligação também caiu (ICE fora do ar) por 12s, ou 45s sem nada mesmo com ela de pé:
+    // quem está transmitindo pesado ou com a aba escondida pode atrasar o "ainda estou aqui" sem ter saído.
     const saiu = () => {
-      clearInterval(c.vigia); telasAtivas.delete(c.peer); removerTela(c.peer);
+      if (c.foi) return; c.foi = true;
+      c.pararVigia && c.pararVigia(); telasAtivas.delete(c.peer); removerTela(c.peer);
       const e = enviando.get(c.peer); if (e) { try { e.close(); } catch (x) {} enviando.delete(c.peer); }
-      if (conns.delete(c)) { difunde({ t: 'saiu', ...c.perfil }); atualizarSala(); }
+      const outra = c.cid && [...conns].some(x => x !== c && x.cid === c.cid);  // mesma pessoa já voltou por outra conexão
+      if (conns.delete(c)) { if (!c.silencio && !outra) difunde({ t: 'saiu', ...c.perfil }); atualizarSala(); }
       try { c.close(); } catch (e) {}
     };
+    c.saiu = saiu;
     c.visto = Date.now();
-    c.vigia = setInterval(() => { if (Date.now() - c.visto > 12000) saiu(); }, 3000);
+    const ligado = () => { const pc = c.peerConnection; return !!pc && ['connected', 'completed'].includes(pc.iceConnectionState); };
+    c.pararVigia = tique(() => {
+      if (c.open) try { c.send({ t: 'ping' }); } catch (e) {}  // pergunta "ainda está aí?" (a resposta não depende do relógio da aba dela)
+      const quieto = Date.now() - c.visto;
+      if (quieto > 45000 || (quieto > 12000 && !ligado())) saiu();
+    }, 3000);
     c.on('open', () => { const pc = c.peerConnection;
       if (pc) pc.addEventListener('iceconnectionstatechange', () => { if (['failed', 'closed'].includes(pc.iceConnectionState)) saiu(); }); });
     c.on('error', saiu);
@@ -858,7 +882,14 @@ function criarSala(tentativa = 0) {
       c.visto = Date.now();
       if (!d || typeof d !== 'object') return;
       if (d.t === 'tchau') return saiu();
-      if (d.t === 'oi' && !c.perfil) { c.perfil = { nome: limpaNome(d.nome), av: Math.max(0, Math.min(6, d.av | 0)) }; conns.add(c); difunde({ t: 'entrou', ...c.perfil }); atualizarSala(); }
+      if (d.t === 'ping' || d.t === 'pong') return;
+      if (d.t === 'oi' && !c.perfil) {
+        c.perfil = { nome: limpaNome(d.nome), av: Math.max(0, Math.min(6, d.av | 0)) };
+        c.cid = typeof d.cid === 'string' ? d.cid.slice(0, 40) : '';
+        let voltou = false;  // mesma aba entrando de novo: tira a conexão velha sem avisar SAIU/ENTROU
+        if (c.cid) [...conns].forEach(x => { if (x !== c && x.cid === c.cid) { voltou = true; x.silencio = true; x.saiu(); } });
+        conns.add(c); if (!voltou) difunde({ t: 'entrou', ...c.perfil }); atualizarSala();
+      }
       else if (d.t === 'msg' && c.perfil) { const txt = String(d.txt || '').trim().slice(0, 200); if (txt) difunde({ t: 'msg', ...c.perfil, txt }, c); }
       else if (d.t === 'pedido' && c.perfil) {
         if (d.para === peer.id) aplicarPedido(c.peer, d);
