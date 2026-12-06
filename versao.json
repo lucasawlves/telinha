@@ -1,5 +1,5 @@
 {
-  "programa": "1.1.0",
-  "novidades": "Primeira versão com atualização automática pelo GitHub.",
+  "programa": "1.3.0",
+  "novidades": "Live mais lisa com jogo pesado: a Telinha pede prioridade na placa de vídeo para a captura não travar.",
   "download": "https://github.com/lucasawlves/telinha/releases/latest/download/Telinha-Instalador.exe"
 }
