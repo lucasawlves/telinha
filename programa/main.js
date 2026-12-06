@@ -23,6 +23,21 @@ app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('force_high_performance_gpu');  // notebook: usa a placa de vídeo dedicada
 
+// jogo pesado (ex.: Spider-Man) usa 100% da placa de vídeo e a captura fica sem vez: a live chega com 2-10 fps.
+// Pede prioridade ALTA na placa (e um pouco acima do normal no processador) para os processos da Telinha.
+let ultimaPrioridade = '';
+function prioridadeGpu() {
+  if (process.platform !== 'win32') return;
+  try {
+    const pids = app.getAppMetrics().map(m => m.pid).filter(Boolean).sort((a, b) => a - b), chave = pids.join(',');
+    if (!pids.length || chave === ultimaPrioridade) return;
+    ultimaPrioridade = chave;
+    const p = spawn(path.join(__dirname, 'captura-audio.exe'), ['--prioridade-gpu', ...pids.map(String)], { windowsHide: true });
+    p.stderr.on('data', d => { if (process.env.TELINHA_TESTE) console.log('prioridade', String(d).trim()); });
+    p.on('error', () => {});
+  } catch (e) {}
+}
+
 function criarJanela() {
   win = new BrowserWindow({
     icon: path.join(__dirname, 'icone.ico'),
@@ -81,6 +96,7 @@ async function conferirAtualizacao() {
 app.whenReady().then(() => {
   session.defaultSession.setPermissionRequestHandler((wc, perm, cb) => cb(['media', 'display-capture', 'clipboard-sanitized-write', 'fullscreen'].includes(perm)));
   ipcMain.handle('janelas', async () => {
+    prioridadeGpu(); setTimeout(prioridadeGpu, 8000);  // a captura abre processos novos: confere de novo depois
     const fontes = await desktopCapturer.getSources({ types: ['window', 'screen'], thumbnailSize: { width: 320, height: 180 }, fetchWindowIcons: true });
     return fontes.filter(f => !/^Telinha$/.test(f.name)).map(f => ({
       id: f.id, nome: f.name, tela: f.id.startsWith('screen:'),
@@ -106,6 +122,7 @@ app.whenReady().then(() => {
   ipcMain.handle('audio-parar', () => { pararCaptura(); return true; });
   criarJanela();
   setTimeout(conferirAtualizacao, 4000);
+  setTimeout(prioridadeGpu, 3000); setInterval(prioridadeGpu, 30000);
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) criarJanela(); });
 });
 app.on('window-all-closed', () => { pararCaptura(); app.quit(); });

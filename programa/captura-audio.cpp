@@ -1,5 +1,6 @@
 // captura-audio.exe — pega SÓ o som de um programa (e dos processos filhos dele) no Windows 11+
 // Uso: captura-audio.exe --hwnd <numero da janela>   ou   captura-audio.exe --pid <pid>
+//      captura-audio.exe --prioridade-gpu <pid>...  (só dá prioridade na placa de vídeo e sai)
 // Saída (stdout): PCM 16 bits, 48000 Hz, estéreo, intercalado. Mensagens de erro vão para stderr.
 // Usa a API "process loopback" do Windows (ActivateAudioInterfaceAsync + VAD\Process_Loopback).
 #define WIN32_LEAN_AND_MEAN
@@ -42,7 +43,29 @@ public:
   STDMETHODIMP ActivateCompleted(IActivateAudioInterfaceAsyncOperation *) override { SetEvent(pronto); return S_OK; }
 };
 
+// --prioridade-gpu <pid> [<pid>...]: pede ao Windows prioridade ALTA na placa de vídeo para esses processos
+// (o mesmo truque do OBS). Sem isso, um jogo usando 100% da placa deixa a captura com 2-10 quadros por segundo.
+// Usa HIGH (não REALTIME): não precisa de administrador e não trava o jogo.
+typedef LONG (APIENTRY *PrioridadeGpuFn)(HANDLE, INT);
+static int prioridadeGpu(int argc, char **argv, int ini) {
+  HMODULE g = LoadLibraryW(L"gdi32.dll");
+  PrioridadeGpuFn fn = g ? (PrioridadeGpuFn)GetProcAddress(g, "D3DKMTSetProcessSchedulingPriorityClass") : NULL;
+  int ok = 0;
+  for (int i = ini; i < argc; i++) {
+    DWORD pid = (DWORD)strtoul(argv[i], NULL, 10); if (!pid) continue;
+    HANDLE h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) { fprintf(stderr, "pid %lu: sem acesso\n", (unsigned long)pid); continue; }
+    LONG st = fn ? fn(h, 4 /* D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH */) : -1;
+    SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS);  // processador: um pouco acima do normal
+    fprintf(stderr, "pid %lu: gpu %s (0x%08lx)\n", (unsigned long)pid, st == 0 ? "ALTA" : "falhou", (unsigned long)st);
+    if (st == 0) ok++;
+    CloseHandle(h);
+  }
+  return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "--prioridade-gpu")) return prioridadeGpu(argc, argv, 2);
   DWORD pid = 0;
   for (int i = 1; i + 1 < argc; i++) {
     if (!strcmp(argv[i], "--pid")) pid = (DWORD)strtoul(argv[i + 1], NULL, 10);

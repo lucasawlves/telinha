@@ -3,7 +3,7 @@ Unicode true
 !include "MUI2.nsh"
 !define NOME "Telinha"
 !ifndef VERSAO
-  !define VERSAO "1.1.0"
+  !define VERSAO "1.3.0"
 !endif
 !ifndef ORIGEM
   !define ORIGEM "Telinha"
