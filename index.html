@@ -952,7 +952,7 @@ $('q').addEventListener('change', () => {
   t.applyConstraints(c).catch(e => console.error('qualidade', e));
 });
 // bitrate real a cada 2s: ↓ o que chega da tela grande, ou ↑ o que eu mando (média por pessoa)
-let taxaAnt = new Map();
+let taxaAnt = new Map(); let capturaLenta = 0, avisouCaptura = false;
 setInterval(async () => {
   const agora = new Map(); let txt = '';
   const t = ouvindo() && telas.get(principal);
@@ -961,14 +961,20 @@ setInterval(async () => {
     const a = r0 && taxaAnt.get('in' + principal); if (r0) agora.set('in' + principal, r0);
     if (a && r0.timestamp > a.timestamp) txt = '↓ ' + ((r0.bytesReceived - a.bytesReceived) * 8 / (r0.timestamp - a.timestamp) / 1000).toFixed(1).replace('.', ',') + ' Mbps' + (r0.framesPerSecond ? ' · ' + Math.round(r0.framesPerSecond) + ' FPS' : '');
   } else if (stream) {
-    let soma = 0, n = 0, fpsMin = 0, motivo = '';
+    let soma = 0, n = 0, fpsMin = 0, motivo = '', capFps = null;
     for (const [id, c] of enviando) {
       try { (await c.peerConnection.getStats()).forEach(r => {
+        if (r.type === 'media-source' && r.kind === 'video' && r.framesPerSecond != null) capFps = capFps == null ? r.framesPerSecond : Math.min(capFps, r.framesPerSecond);
         if (r.type === 'outbound-rtp' && r.kind === 'video') { const k = id + r.ssrc, a = taxaAnt.get(k); agora.set(k, r);
           if (a && r.timestamp > a.timestamp) { soma += (r.bytesSent - a.bytesSent) * 8 / (r.timestamp - a.timestamp); n++; }
           if (r.framesPerSecond != null) fpsMin = fpsMin ? Math.min(fpsMin, r.framesPerSecond) : r.framesPerSecond;
           if (r.qualityLimitationReason === 'cpu') motivo = ' · PC PESADO'; else if (r.qualityLimitationReason === 'bandwidth' && !motivo) motivo = ' · INTERNET'; } }); } catch (e) {}
     }
+    // captura lenta: o próprio PC não está entregando quadros (jogo usando a placa de vídeo toda), não é a internet
+    const alvoFps = +$('q').value.split(',')[1] || 30;
+    capturaLenta = capFps != null && capFps < Math.min(15, alvoFps / 2) ? capturaLenta + 1 : 0;
+    if (capturaLenta >= 2) motivo = ' · CAPTURA LENTA';
+    if (capturaLenta === 4 && !avisouCaptura) { avisouCaptura = true; st('CAPTURA LENTA: se for jogo, ele está usando a placa de vídeo toda. Limite o FPS do jogo (V-Sync ou 60) e use janela sem borda, ou compartilhe a TELA INTEIRA.'); }
     if (n) txt = '↑ ' + (soma / n / 1000).toFixed(1).replace('.', ',') + ' Mbps' + (n > 1 ? ' x' + n : '') + (fpsMin ? ' · ' + Math.round(fpsMin) + ' FPS' : '') + motivo;
   }
   taxaAnt = agora;
