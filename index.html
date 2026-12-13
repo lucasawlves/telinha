@@ -1009,6 +1009,7 @@ async function start(tabOnly, pronto) {
 
 function stop(manterSom, semAviso) {
   if (window.telinhaApp && !manterSom) pararSomApp();
+  if (window.pararLol) window.pararLol();
   enviando.forEach(c => { try { c.close(); } catch (e) {} }); enviando.clear();
   const tinha = !!stream;
   if (stream) stream.getTracks().forEach(t => t.stop());
@@ -1045,16 +1046,17 @@ $('tab').onclick = () => window.telinhaApp ? abrirSeletor() : start(true);
     const no = new AudioWorkletNode(ctx, 'fila', { numberOfInputs: 0, outputChannelCount: [2] });
     const dest = ctx.createMediaStreamDestination(); no.connect(dest); await ctx.resume();
     const somApp_ = somApp = { ctx, no, inicio: Date.now(), ultimoSom: 0, avisou: false };
-    const AVISO = 'SEM SOM: nada tocando em "' + String(nomeJanela || 'programa').slice(0, 40) + '". Dá play ou escolha a janela certa.';
+    somApp_.nomear = n => { somApp_.aviso = 'SEM SOM: nada tocando em "' + String(n || 'programa').slice(0, 40) + '". Dá play ou escolha a janela certa.'; };
+    somApp_.nomear(nomeJanela);
     window.telinhaApp.aoAudio(d => {
       const u = d instanceof Uint8Array ? d : new Uint8Array(d), c = u.slice().buffer, a = new Int16Array(c);
-      for (let i = 0; i < a.length; i += 7) if (a[i] > 30 || a[i] < -30) { somApp_.ultimoSom = Date.now(); if (somApp_.avisou) { somApp_.avisou = false; if ($('st').textContent === AVISO) st(''); } break; }
+      for (let i = 0; i < a.length; i += 7) if (a[i] > 30 || a[i] < -30) { somApp_.ultimoSom = Date.now(); if (somApp_.avisou) { somApp_.avisou = false; if ($('st').textContent === somApp_.aviso) st(''); } break; }
       no.port.postMessage(c, [c]);
     });
     // aviso na tela se a transmissão estiver indo sem som (8s sem nada chegando do programa)
     somApp_.vigia = setInterval(() => {
       if (somApp !== somApp_) return clearInterval(somApp_.vigia);
-      if (!somApp_.avisou && Date.now() - Math.max(somApp_.inicio, somApp_.ultimoSom) > 8000) { somApp_.avisou = true; st(AVISO); }
+      if (!somApp_.avisou && Date.now() - Math.max(somApp_.inicio, somApp_.ultimoSom) > 8000) { somApp_.avisou = true; st(somApp_.aviso); }
     }, 2000);
     window.telinhaApp.aoStatus(m => {
       if (/^ERRO/.test(m)) st('Sem som do programa: ' + (/ativar|Mmdevapi|indispon/.test(m) ? 'precisa do Windows 11.' : m.replace(/^ERRO /, '')));
@@ -1096,10 +1098,79 @@ $('tab').onclick = () => window.telinhaApp ? abrirSeletor() : start(true);
       stop();
       if (comSom && !f.tela) { try { const t = await somDoPrograma(f.id.split(':')[1], f.nome); if (t) s.addTrack(t); } catch (e) { console.error(e); st('Sem som do programa.'); } }
       await start(false, s);
+      vigiarLol(f);
       if (f.tela) st('TELA INTEIRA vai SEM SOM. Para ter som, escolha a janela do programa.');
       else if (!comSom) st('Transmitindo SEM SOM (botão "SOM SÓ DESTE PROGRAMA" desligado).');
     } catch (e) { console.error(e); st('Não deu para capturar essa janela.'); }
   };
+  // ===== LoL: saiu da seleção de campeões e abriu a partida -> a transmissão troca sozinha para a janela do jogo =====
+  // (e quando a partida acaba, volta para o cliente). Sem parar a live: quem assiste nem reconecta.
+  const LOL_CLIENTE = /^League of Legends$/i, LOL_JOGO = /^League of Legends \(TM\) Client/i;
+  let lol = null;  // { fonte, timer, trocando }
+  window.pararLol = () => { if (lol) { clearTimeout(lol.timer); lol = null; } };
+  function vigiarLol(f) {
+    window.pararLol();
+    if (!f || f.tela || !(LOL_CLIENTE.test(f.nome) || LOL_JOGO.test(f.nome))) return;
+    lol = { fonte: f, timer: 0, trocando: false };
+    if (stream) stream.getVideoTracks()[0].onended = () => fimDaJanela();
+    proximaOlhada();
+  }
+  function proximaOlhada() {
+    if (!lol) return;
+    clearTimeout(lol.timer);
+    // no cliente olha a cada 2s (a partida pode abrir a qualquer momento); no jogo só de vez em quando (pesa menos)
+    lol.timer = setTimeout(olharLol, LOL_JOGO.test(lol.fonte.nome) ? 10000 : 2000);
+  }
+  async function olharLol() {
+    const eu = lol; if (!eu || eu.trocando || !stream) return proximaOlhada();
+    let fontes = [];
+    try { fontes = await window.telinhaApp.janelas(); } catch (e) {}
+    if (lol !== eu) return;
+    const jogo = fontes.find(x => LOL_JOGO.test(x.nome)), cliente = fontes.find(x => LOL_CLIENTE.test(x.nome));
+    if (LOL_CLIENTE.test(eu.fonte.nome) && jogo) await trocarFonte(jogo, 'PARTIDA COMEÇOU: compartilhando o jogo.');
+    else if (LOL_JOGO.test(eu.fonte.nome) && !jogo && cliente) await trocarFonte(cliente, 'PARTIDA ACABOU: voltou para o cliente do LoL.');
+    proximaOlhada();
+  }
+  async function fimDaJanela() {  // a janela que eu mostrava fechou (fim da partida)
+    const eu = lol; if (!eu) return stop();
+    if (eu.trocando) return;
+    let fontes = []; try { fontes = await window.telinhaApp.janelas(); } catch (e) {}
+    if (lol !== eu) return;
+    const outra = LOL_JOGO.test(eu.fonte.nome) ? fontes.find(x => LOL_CLIENTE.test(x.nome)) : fontes.find(x => LOL_JOGO.test(x.nome));
+    if (outra && await trocarFonte(outra, LOL_JOGO.test(outra.nome) ? 'PARTIDA COMEÇOU: compartilhando o jogo.' : 'PARTIDA ACABOU: voltou para o cliente do LoL.')) return proximaOlhada();
+    stop(); st('');
+  }
+  async function trocarFonte(f, msg) {
+    const eu = lol; if (!eu || !stream) return false;
+    eu.trocando = true;
+    try {
+      const [h, fps] = $('q').value.split(',').map(Number);
+      const m = { chromeMediaSource: 'desktop', chromeMediaSourceId: f.id, maxFrameRate: fps };
+      if (h) { m.maxHeight = h; m.maxWidth = Math.round(h * 16 / 9) * 2; }
+      const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { mandatory: m } });
+      const nova = s.getVideoTracks()[0];
+      if (lol !== eu || !stream) { nova.stop(); return false; }
+      nova.contentHint = modoJogo() || fps >= 60 ? 'motion' : 'detail';
+      const velha = stream.getVideoTracks()[0];
+      // troca a imagem em cada envio já aberto (sem desligar e ligar de novo)
+      await Promise.all([...enviando.values()].map(c => {
+        const sd = c.peerConnection && c.peerConnection.getSenders().find(x => x.track && x.track.kind === 'video');
+        return sd ? sd.replaceTrack(nova).catch(e => console.error('troca', e)) : null;
+      }));
+      if (velha) { velha.onended = null; stream.removeTrack(velha); velha.stop(); }
+      stream.addTrack(nova);
+      nova.onended = () => fimDaJanela();
+      // som: passa a pegar só do programa novo (a faixa de som da live continua a mesma)
+      if (somApp) { somApp.nomear(f.nome); somApp.inicio = Date.now(); somApp.avisou = false; try { await window.telinhaApp.audioIniciar(f.id.split(':')[1]); } catch (e) { console.error(e); } }
+      eu.fonte = f;
+      enviando.forEach(c => c.setBitrate && c.setBitrate());
+      cards.forEach(c => { if (c.video.srcObject === stream) { c.video.srcObject = null; c.video.srcObject = stream; c.video.play().catch(() => {}); } });
+      if (v.srcObject === stream) { v.srcObject = null; v.srcObject = stream; v.play().catch(() => {}); }
+      st(msg);
+      return true;
+    } catch (e) { console.error('lol', e); return false; }
+    finally { eu.trocando = false; }
+  }
   if (window.telinhaApp) { $('tab').textContent = 'Compartilhar programa'; document.body.classList.add('app'); }
   $('stop').onclick = () => { stop(); st(''); };
   const copiado = () => { $('copy').textContent = 'Copiado!'; setTimeout(() => $('copy').textContent = 'Copiar link', 1500); };
